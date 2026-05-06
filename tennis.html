@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>Tennis</title>
+  <style>
+    /* ========== リセット & ベースレイアウト ========== */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    /* 画面中央にキャンバスを配置する */
+    body {
+      background: #0a0a0a;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+      color: #fff;
+    }
+
+    h1 {
+      font-size: 2rem;
+      letter-spacing: 0.3em;
+      margin-bottom: 12px;
+      color: #f0f0f0;
+    }
+
+    /* 操作説明テキスト */
+    #info {
+      font-size: 0.75rem;
+      color: #666;
+      margin-bottom: 16px;
+      letter-spacing: 0.1em;
+    }
+
+    /* ゲームコート（Canvas要素） */
+    canvas {
+      border: 2px solid #333;
+      background: #111;
+    }
+
+    /* ========== オーバーレイ（タイトル画面 / ゲームオーバー画面） ========== */
+    /* Canvasの上に position:absolute で重ねる */
+    #overlay {
+      position: absolute;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+    }
+
+    /* メインメッセージ（"TENNIS" / "YOU WIN!" / "AI WINS"） */
+    #overlay .msg {
+      font-size: 2rem;
+      letter-spacing: 0.2em;
+      text-align: center;
+    }
+
+    /* サブメッセージ（難易度案内 / 最終スコア） */
+    #overlay .sub {
+      font-size: 0.9rem;
+      color: #aaa;
+      letter-spacing: 0.15em;
+    }
+
+    /* ボタン共通スタイル（透明背景→ホバーで白反転） */
+    button {
+      margin-top: 8px;
+      padding: 10px 32px;
+      font-family: 'Courier New', monospace;
+      font-size: 1rem;
+      letter-spacing: 0.2em;
+      background: transparent;
+      color: #fff;
+      border: 2px solid #fff;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    button:hover {
+      background: #fff;
+      color: #111;
+    }
+
+    /* ========== 難易度選択ボタン ========== */
+    #difficulty {
+      display: flex;
+      gap: 10px;
+      margin-top: 4px;
+    }
+    #difficulty button {
+      padding: 6px 18px;
+      font-size: 0.8rem;
+    }
+    /* 選択中の難易度を白反転で強調 */
+    #difficulty button.active {
+      background: #fff;
+      color: #111;
+    }
+  </style>
+</head>
+<body>
+  <h1>TENNIS</h1>
+  <div id="info">W/S or ↑/↓ to move &nbsp;|&nbsp; First to 7 wins</div>
+
+  <!--
+    position:relative のラッパーで Canvas と Overlay を重ねる構造:
+      <div style="position:relative">
+        <canvas>          ← ゲーム描画
+        <div#overlay>     ← タイトル/ゲームオーバー UI（Canvas上に絶対配置）
+  -->
+  <div style="position:relative;">
+    <canvas id="c" width="800" height="500"></canvas>
+    <div id="overlay">
+      <div class="msg" id="msg">TENNIS</div>
+      <div class="sub" id="sub">難易度を選んでください</div>
+      <div id="difficulty">
+        <button id="easy"   onclick="setDifficulty('easy')">EASY</button>
+        <button id="normal" class="active" onclick="setDifficulty('normal')">NORMAL</button>
+        <button id="hard"   onclick="setDifficulty('hard')">HARD</button>
+      </div>
+      <button onclick="startGame()">START</button>
+    </div>
+  </div>
+
+  <script>
+    // ========== Canvas セットアップ ==========
+    const canvas  = document.getElementById('c');
+    const ctx     = canvas.getContext('2d');
+    const W       = canvas.width;   // 800px
+    const H       = canvas.height;  // 500px
+    const overlay = document.getElementById('overlay');
+
+    // ========== 定数 ==========
+    const PADDLE_W  = 12;   // パドルの幅 (px)
+    const PADDLE_H  = 80;   // パドルの高さ (px)
+    const BALL_R    = 8;    // ボールの半径 (px)
+    const WIN_SCORE = 7;    // 勝利に必要なポイント数
+
+    // ========== 難易度パラメータ ==========
+    // aiSpeed : AI パドルが 1 フレームに動ける最大 px
+    // ballSpeed: ゲーム開始時のボール速度 (px/frame)
+    const diff = {
+      easy:   { aiSpeed: 2.5, ballSpeed: 5 },
+      normal: { aiSpeed: 4,   ballSpeed: 7 },
+      hard:   { aiSpeed: 6,   ballSpeed: 9 },
+    };
+    let currentDiff = 'normal'; // 初期難易度
+
+    // 難易度ボタンをクリックしたときに呼ばれる
+    function setDifficulty(d) {
+      currentDiff = d;
+      // すべてのボタンから active クラスを外し、選択されたものだけ付ける
+      document.querySelectorAll('#difficulty button').forEach(b => b.classList.remove('active'));
+      document.getElementById(d).classList.add('active');
+    }
+
+    // ========== ゲームオブジェクト（毎ゲーム initObjects で初期化） ==========
+    let player;    // プレイヤーパドル { x, y, w, h }
+    let ai;        // AI パドル      { x, y, w, h }
+    let ball;      // ボール          { x, y, vx, vy, r }
+    let scores;    // 得点            { player, ai }
+    let gameState; // 'playing' | 'ended'
+    let keys;      // 押下中のキーを管理する辞書
+    let animId;    // requestAnimationFrame の ID（キャンセル用）
+
+    // ゲームオブジェクトを初期状態にリセットする
+    function initObjects() {
+      const s = diff[currentDiff].ballSpeed;
+
+      // プレイヤーパドル: 左端に配置
+      player = { x: 24, y: H / 2 - PADDLE_H / 2, w: PADDLE_W, h: PADDLE_H, dy: 0 };
+
+      // AI パドル: 右端に配置
+      ai = { x: W - 24 - PADDLE_W, y: H / 2 - PADDLE_H / 2, w: PADDLE_W, h: PADDLE_H };
+
+      // ボール: 画面中央から左右ランダム方向へ発射
+      ball = {
+        x: W / 2, y: H / 2,
+        vx: (Math.random() < 0.5 ? 1 : -1) * s,  // 左右どちらかへ
+        vy: (Math.random() * 2 - 1) * s * 0.6,   // 上下に少し角度をつける
+        r: BALL_R,
+      };
+
+      scores    = { player: 0, ai: 0 };
+      keys      = {};
+    }
+
+    // START / PLAY AGAIN ボタンで呼ばれる
+    function startGame() {
+      overlay.style.display = 'none'; // オーバーレイを非表示
+      initObjects();
+      gameState = 'playing';
+      cancelAnimationFrame(animId);   // 前回のループが残っていればキャンセル
+      loop();
+    }
+
+    // ========== キーボード入力 ==========
+    // keys オブジェクトに押下状態を記録（複数キー同時対応）
+    document.addEventListener('keydown', e => {
+      keys[e.key] = true;
+      // ↑↓ キーによるページスクロールを防止
+      if (['ArrowUp', 'ArrowDown', 'w', 's'].includes(e.key)) e.preventDefault();
+    });
+    document.addEventListener('keyup', e => keys[e.key] = false);
+
+    // ========== ゲームロジック更新（1フレームごとに呼ばれる） ==========
+    function update() {
+      // --- プレイヤーパドル移動 ---
+      const speed = 6; // プレイヤーパドルの移動速度 (px/frame)
+      if (keys['ArrowUp']   || keys['w'] || keys['W']) player.y -= speed;
+      if (keys['ArrowDown'] || keys['s'] || keys['S']) player.y += speed;
+      // コート上下端でクランプ
+      player.y = Math.max(0, Math.min(H - PADDLE_H, player.y));
+
+      // --- AI パドル移動（単純追従 AI） ---
+      // パドルの中心がボールの y 座標を追う。反応速度が難易度を左右する
+      const aiCfg    = diff[currentDiff];
+      const aiCenter = ai.y + PADDLE_H / 2;
+      if      (aiCenter < ball.y - 4) ai.y += aiCfg.aiSpeed; // ボールが下 → 下へ
+      else if (aiCenter > ball.y + 4) ai.y -= aiCfg.aiSpeed; // ボールが上 → 上へ
+      ai.y = Math.max(0, Math.min(H - PADDLE_H, ai.y));
+
+      // --- ボール移動 ---
+      ball.x += ball.vx;
+      ball.y += ball.vy;
+
+      // 上下の壁で反射
+      if (ball.y - ball.r <= 0) { ball.y = ball.r;      ball.vy *= -1; }
+      if (ball.y + ball.r >= H) { ball.y = H - ball.r;  ball.vy *= -1; }
+
+      // --- パドルとの衝突判定 ---
+      if (hitPaddle(ball, player)) bounceBall(ball, player,  1); // 右方向へ跳ね返す
+      if (hitPaddle(ball, ai))     bounceBall(ball, ai,     -1); // 左方向へ跳ね返す
+
+      // --- 得点判定 ---
+      if (ball.x - ball.r <= 0) {
+        // ボールが左端を越えた → AI の得点
+        scores.ai++;
+        checkWin() || resetBall(1); // 勝利でなければボールをリセット
+      } else if (ball.x + ball.r >= W) {
+        // ボールが右端を越えた → プレイヤーの得点
+        scores.player++;
+        checkWin() || resetBall(-1);
+      }
+    }
+
+    // AABB（軸平行境界ボックス）による円とパドルの衝突判定
+    function hitPaddle(b, p) {
+      return (
+        b.x - b.r < p.x + p.w && // ボール左端がパドル右端より左
+        b.x + b.r > p.x       && // ボール右端がパドル左端より右
+        b.y - b.r < p.y + p.h && // ボール上端がパドル下端より上
+        b.y + b.r > p.y           // ボール下端がパドル上端より下
+      );
+    }
+
+    // パドルにボールが当たったときの跳ね返し処理
+    // dir: +1 = 右へ（プレイヤー側）、-1 = 左へ（AI 側）
+    function bounceBall(b, p, dir) {
+      // パドル中心からのずれを -1.0〜+1.0 に正規化
+      const relY = (b.y - (p.y + p.h / 2)) / (p.h / 2);
+
+      // ラリーのたびに 5% 加速、ただし上限あり
+      const speed    = Math.hypot(b.vx, b.vy) * 1.05;
+      const maxSpeed = diff[currentDiff].ballSpeed * 2;
+      const s        = Math.min(speed, maxSpeed);
+
+      // ずれ量に応じて最大 ±60° の角度で跳ね返す
+      const angle = relY * 60 * (Math.PI / 180);
+      b.vx = dir * s * Math.cos(angle);
+      b.vy =       s * Math.sin(angle);
+
+      // パドル内部にめり込まないよう位置を補正
+      b.x = dir === 1 ? p.x + p.w + b.r + 1 : p.x - b.r - 1;
+    }
+
+    // 得点後にボールを中央へリセットする
+    // dir: 次のサーブ方向（+1 = 右、-1 = 左）
+    function resetBall(dir) {
+      const s  = diff[currentDiff].ballSpeed;
+      ball.x   = W / 2;
+      ball.y   = H / 2;
+      ball.vx  = dir * s;
+      ball.vy  = (Math.random() * 2 - 1) * s * 0.6;
+    }
+
+    // 勝利条件を確認し、達成していればゲームオーバー画面を表示する
+    // 戻り値: 勝敗が決まった場合 true、継続中は false
+    function checkWin() {
+      if (scores.player >= WIN_SCORE || scores.ai >= WIN_SCORE) {
+        gameState = 'ended';
+        const won = scores.player >= WIN_SCORE;
+
+        // 勝敗メッセージ（緑=勝ち、赤=負け）
+        const msgEl = document.getElementById('msg');
+        msgEl.textContent = won ? 'YOU WIN!' : 'AI WINS';
+        msgEl.style.color = won ? '#7fff7f' : '#ff7f7f';
+
+        // 最終スコア表示
+        document.getElementById('sub').textContent = `${scores.player} - ${scores.ai}`;
+
+        // オーバーレイを再表示
+        document.getElementById('difficulty').style.display = 'flex';
+        overlay.style.display = 'flex';
+        overlay.querySelector('button:last-child').textContent = 'PLAY AGAIN';
+        return true;
+      }
+      return false;
+    }
+
+    // ========== 描画 ==========
+    function draw() {
+      // 前フレームを消去
+      ctx.clearRect(0, 0, W, H);
+
+      // --- コート中央線（点線） ---
+      ctx.setLineDash([8, 12]);
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth   = 2;
+      ctx.beginPath();
+      ctx.moveTo(W / 2, 0);
+      ctx.lineTo(W / 2, H);
+      ctx.stroke();
+      ctx.setLineDash([]); // 点線を解除
+
+      // --- スコア表示 ---
+      ctx.fillStyle   = '#555';
+      ctx.font        = 'bold 64px Courier New';
+      ctx.textAlign   = 'center';
+      ctx.fillText(scores.player, W / 4,     80); // 左上にプレイヤースコア
+      ctx.fillText(scores.ai,     3 * W / 4, 80); // 右上に AI スコア
+
+      ctx.fillStyle = '#333';
+      ctx.font      = '14px Courier New';
+      ctx.fillText('PLAYER', W / 4,     100);
+      ctx.fillText('AI',     3 * W / 4, 100);
+
+      // --- パドル描画 ---
+      ctx.fillStyle = '#eee';
+      roundRect(player.x, player.y, PADDLE_W, PADDLE_H, 4);
+      roundRect(ai.x,     ai.y,     PADDLE_W, PADDLE_H, 4);
+
+      // --- ボール本体 ---
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffe066'; // 黄色
+      ctx.fill();
+
+      // --- ボールの発光エフェクト（半透明の大きい円） ---
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, BALL_R + 4, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,224,102,0.15)';
+      ctx.fill();
+    }
+
+    // 角丸矩形を描画するヘルパー（Canvas API に roundRect が無い環境向け）
+    function roundRect(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y,     x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h,     x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y,         x + r, y);
+      ctx.fill();
+    }
+
+    // ========== メインループ ==========
+    // requestAnimationFrame で毎フレーム update → draw を繰り返す
+    function loop() {
+      if (gameState === 'playing') update(); // playing 以外（ended）は更新停止
+      draw();
+      animId = requestAnimationFrame(loop);
+    }
+
+    // ページ読み込み時: オブジェクトを初期化して静止画を一枚描く
+    initObjects();
+    draw();
+  </script>
+</body>
+</html>
